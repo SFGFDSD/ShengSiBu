@@ -1,0 +1,208 @@
+// ==UserScript==
+// @name         X/Twitter - 恢复帖子中的多图网格
+// @namespace    local.x-media-grid
+// @version      1.0.0
+// @description  禁用 X 的媒体左右滑动，让帖子再次使用多图网格。
+// @match        https://x.com/*
+// @match        https://twitter.com/*
+// @run-at       document-start
+// @grant        none
+// @inject-into  page
+// ==/UserScript==
+
+(() => {
+    "use strict";
+
+    const FLAG = "rweb_media_carousel_enabled";
+    const INITIAL_STATE = "__INITIAL_STATE__";
+    const PATCHED = Symbol("x-media-grid-patched");
+
+    const isObject = value => value !== null && (typeof value === "object" || typeof value === "function");
+
+    // X has changed where it reads feature switches several times. Patch the
+    // bootstrap state as well as the live FeatureSwitches object when it is
+    // available through React.
+    function patchState(root) {
+        if (!isObject(root)) return false;
+
+        let changed = false;
+        const seen = new WeakSet();
+        const stack = [root];
+        let inspected = 0;
+
+        while (stack.length && inspected++ < 50000) {
+            const value = stack.pop();
+            if (!isObject(value) || seen.has(value)) continue;
+            seen.add(value);
+
+            if (value[FLAG] && isObject(value[FLAG]) && "value" in value[FLAG]) {
+                try {
+                    if (value[FLAG].value !== false) value[FLAG].value = false;
+                    changed = true;
+                } catch (_) {}
+            }
+
+            let keys;
+            try {
+                keys = Object.keys(value);
+            } catch (_) {
+                continue;
+            }
+            for (const key of keys) {
+                let child;
+                try {
+                    child = value[key];
+                } catch (_) {
+                    continue;
+                }
+                if (key === FLAG && isObject(child) && "value" in child) {
+                    try {
+                        if (child.value !== false) child.value = false;
+                        changed = true;
+                    } catch (_) {}
+                }
+                if (isObject(child)) stack.push(child);
+            }
+        }
+        return changed;
+    }
+
+    function patchFeatureSwitches(featureSwitches) {
+        if (!isObject(featureSwitches)) return false;
+        if (featureSwitches[PATCHED]) return true;
+
+        let patched = false;
+        const wrap = method => {
+            if (typeof featureSwitches[method] !== "function") return;
+            const original = featureSwitches[method];
+            try {
+                featureSwitches[method] = function (key, ...args) {
+                    if (key === FLAG) return method === "getValue" || method === "getValueWithoutScribeImpression" ? false : false;
+                    return original.call(this, key, ...args);
+                };
+                patched = true;
+            } catch (_) {}
+        };
+
+        // isTrue is what the current media component calls. The value methods
+        // cover versions where the component reads the switch indirectly.
+        wrap("isTrue");
+        wrap("getValue");
+        wrap("getValueWithoutScribeImpression");
+
+        if (patched) {
+            try {
+                Object.defineProperty(featureSwitches, PATCHED, { value: true });
+            } catch (_) {}
+        }
+        return patched;
+    }
+
+    function patchInitialState() {
+        let descriptor;
+        try {
+            descriptor = Object.getOwnPropertyDescriptor(window, INITIAL_STATE);
+        } catch (_) {
+            return;
+        }
+
+        let stored;
+        try {
+            stored = descriptor?.get ? descriptor.get.call(window) : descriptor?.value;
+        } catch (_) {}
+        patchState(stored);
+
+        const oldSetter = descriptor?.set;
+        try {
+            Object.defineProperty(window, INITIAL_STATE, {
+                configurable: true,
+                enumerable: true,
+                get: () => stored,
+                set: value => {
+                    try {
+                        if (oldSetter) oldSetter.call(window, value);
+                    } catch (_) {}
+                    stored = value;
+                    patchState(value);
+                },
+            });
+        } catch (_) {}
+    }
+
+    function fiberFrom(element) {
+        if (!element) return null;
+        try {
+            const key = Object.getOwnPropertyNames(element).find(name =>
+                name.startsWith("__reactFiber$") || name.startsWith("__reactInternalInstance$"));
+            return key ? element[key] : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function featureSwitchesFromFiber(start) {
+        if (!start) return null;
+
+        // The provider is normally an ancestor of primaryColumn. Search the
+        // small ancestor chain first, then fall back to the nearby subtree for
+        // React versions that attach the context differently.
+        const ancestors = [];
+        let current = start;
+        while (current && ancestors.length < 100) {
+            ancestors.push(current);
+            const props = current.memoizedProps || current.pendingProps;
+            const candidate = props?.value?.featureSwitches || props?.featureSwitches;
+            if (candidate?.isTrue || candidate?.getValue) return candidate;
+            current = current.return;
+        }
+
+        const seen = new Set();
+        const stack = [start];
+        let inspected = 0;
+        while (stack.length && inspected++ < 3000) {
+            const fiber = stack.pop();
+            if (!fiber || seen.has(fiber)) continue;
+            seen.add(fiber);
+            const props = fiber.memoizedProps || fiber.pendingProps;
+            const candidate = props?.value?.featureSwitches || props?.featureSwitches;
+            if (candidate?.isTrue || candidate?.getValue) return candidate;
+            if (fiber.return) stack.push(fiber.return);
+            if (fiber.child) stack.push(fiber.child);
+            if (fiber.sibling) stack.push(fiber.sibling);
+        }
+        return null;
+    }
+
+    function scanReact() {
+        const roots = [];
+        try {
+            document.querySelectorAll("[data-testid='primaryColumn'], [role='main']").forEach(node => roots.push(node));
+        } catch (_) {}
+
+        for (const root of roots) {
+            const switches = featureSwitchesFromFiber(fiberFrom(root));
+            if (switches) patchFeatureSwitches(switches);
+        }
+    }
+
+    // Run before X's inline bootstrap state, when a page-world injection is
+    // supported. React scanning remains the fallback for isolated-world userscript managers.
+    patchInitialState();
+
+    const observer = new MutationObserver(scanReact);
+    const startObserver = () => {
+        if (document.documentElement) observer.observe(document.documentElement, { childList: true, subtree: true });
+        scanReact();
+    };
+    if (document.documentElement) startObserver();
+    else document.addEventListener("DOMContentLoaded", startObserver, { once: true });
+
+    // Feature-switch context can be mounted after the first React render and
+    // can also be replaced after navigation/API refreshes. A short retry window
+    // handles both without leaving a permanent timer running.
+    let tries = 0;
+    const retry = setInterval(() => {
+        scanReact();
+        if (++tries >= 120) clearInterval(retry);
+    }, 500);
+})();
